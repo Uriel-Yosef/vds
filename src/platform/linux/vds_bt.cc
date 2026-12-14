@@ -126,6 +126,16 @@ UniqueFd listen_l2cap_psm(std::uint16_t psm) {
                              " listener reuse: " + std::strerror(errno));
   }
 
+  // Require Bluetooth link-key authentication and encryption (prevents
+  // unauthenticated HID injection via BD_ADDR spoofing).
+  bt_security security{};
+  security.level = BT_SECURITY_MEDIUM;
+  if (::setsockopt(fd.get(), SOL_BLUETOOTH, BT_SECURITY, &security,
+                   sizeof(security)) < 0) {
+    throw std::runtime_error("failed to set " + psm_name(psm) +
+                             " security level: " + std::strerror(errno));
+  }
+
   const std::array<std::uint8_t, 6> any_address{};
   sockaddr_l2 sockaddr{};
   fill_l2cap_sockaddr(sockaddr, psm, any_address);

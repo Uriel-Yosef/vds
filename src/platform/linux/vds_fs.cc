@@ -94,8 +94,10 @@ void write_file_atomic(const std::filesystem::path &path,
                        std::string_view text) {
   const std::filesystem::path tmp_path = path.string() + ".tmp";
   {
-    UniqueFd fd(::open(tmp_path.c_str(),
-                       O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, kVdsFileMode));
+    UniqueFd fd(
+        ::open(tmp_path.c_str(),
+               O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+               kVdsFileMode));
     if (!fd) {
       throw std::runtime_error("failed to open " + tmp_path.string() + ": " +
                                std::strerror(errno));

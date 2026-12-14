@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -412,13 +413,21 @@ int open_control_socket(const std::string &path) {
   }
   std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
 
-  if (::bind(fd.get(), reinterpret_cast<const sockaddr *>(&address),
-             sizeof(address)) < 0) {
-    const int error = errno;
+  const mode_t previous_umask = ::umask(0117);
+  const int bind_result = ::bind(
+      fd.get(), reinterpret_cast<const sockaddr *>(&address), sizeof(address));
+  const int bind_error = errno;
+  ::umask(previous_umask);
+  if (bind_result < 0) {
     throw std::runtime_error("failed to bind control socket " + path + ": " +
+                             std::strerror(bind_error));
+  }
+  if (::chmod(path.c_str(), 0660) < 0) {
+    const int error = errno;
+    ::unlink(path.c_str());
+    throw std::runtime_error("failed to chmod control socket " + path + ": " +
                              std::strerror(error));
   }
-  (void)::chmod(path.c_str(), 0660);
 
   if (::listen(fd.get(), 4) < 0) {
     const int error = errno;
@@ -2019,14 +2028,22 @@ void handle_control_client(int control_fd, std::span<VirtualPort> ports,
                              std::string(std::strerror(errno)));
   }
 
+  timeval io_timeout{.tv_sec = 1, .tv_usec = 0};
+  (void)::setsockopt(client_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &io_timeout,
+                     sizeof(io_timeout));
+  (void)::setsockopt(client_fd.get(), SOL_SOCKET, SO_SNDTIMEO, &io_timeout,
+                     sizeof(io_timeout));
+
   std::array<char, 256> buffer{};
   ssize_t got = 0;
   do {
     got = ::read(client_fd.get(), buffer.data(), buffer.size() - 1);
   } while (got < 0 && errno == EINTR);
   if (got < 0) {
-    throw std::runtime_error("read control client failed: " +
-                             std::string(std::strerror(errno)));
+    logger.log(vds::LogScope::Control, vds::LogLevel::Warn,
+               "read control client failed: " +
+                   std::string(std::strerror(errno)));
+    return;
   }
   if (got <= 0) {
     return;

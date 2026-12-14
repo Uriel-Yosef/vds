@@ -85,8 +85,10 @@ void prepare_log_file(const std::string &path) {
 #ifdef _WIN32
   (void)path;
 #else
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
-                        kVdsLogFileMode);
+  const int fd =
+      ::open(path.c_str(),
+             O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+             kVdsLogFileMode);
   if (fd < 0) {
     throw std::runtime_error("failed to open log file: " + path + ": " +
                              std::strerror(errno));

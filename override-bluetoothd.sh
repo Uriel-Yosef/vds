@@ -242,7 +242,7 @@ has_effective_override_setting() {
 disable_input() {
 	local service=$1
 	local base_command=$2
-	local tmp
+	local tmp tmp_new
 
 	tmp=$(mktemp)
 	read_override "${service}" >"${tmp}"
@@ -253,14 +253,15 @@ disable_input() {
 		return
 	fi
 
+	tmp_new=$(mktemp)
 	if ! has_execstart_command "${tmp}" ||
 		! has_bluetoothd_execstart_command "${tmp}"; then
 		{
 			cat "${tmp}"
 			printf '\n'
 			default_override "${base_command}"
-		} >"${tmp}.new"
-		mv "${tmp}.new" "${tmp}"
+		} >"${tmp_new}"
+		mv "${tmp_new}" "${tmp}"
 	else
 		awk -v option="${NOPLUGIN_INPUT}" '
       /^[[:space:]]*ExecStart=.*bluetoothd/ {
@@ -270,12 +271,12 @@ disable_input() {
         }
       }
       { print }
-    ' "${tmp}" >"${tmp}.new"
-		mv "${tmp}.new" "${tmp}"
+    ' "${tmp}" >"${tmp_new}"
+		mv "${tmp_new}" "${tmp}"
 	fi
 
 	write_override "${service}" "${tmp}"
-	rm -f "${tmp}"
+	rm -f "${tmp}" "${tmp_new}"
 }
 
 enable_input() {
