@@ -30,7 +30,8 @@ struct vds_usb_device {
 struct vds_usb_device_ops {
 	int (*enqueue_frame)(void *context, u16 type, const void *payload,
 			     u32 length, gfp_t gfp);
-	int (*defer_feature_get)(void *context, struct urb *urb, u8 report_id);
+	int (*defer_feature_get)(void *context, struct urb *urb, u8 report_id,
+				 u16 requested_length, gfp_t gfp);
 	void (*set_status)(void *context, u32 flags, bool enabled);
 };
 

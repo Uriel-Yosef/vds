@@ -84,8 +84,11 @@ struct vds_urb_context {
 	struct urb *urb;
 	ktime_t ready_time;
 	int status;
+	int unlink_status;
 	u8 feature_report_id;
 	enum vds_urb_context_state state;
+	bool enqueuing;
+	bool unlinked;
 	bool deliver_iso_out;
 	bool deliver_iso_in;
 };
@@ -228,26 +231,57 @@ static int vds_usb_enqueue_frame(void *context, u16 type, const void *payload,
 }
 
 static int vds_usb_defer_feature_get(void *context, struct urb *urb,
-				     u8 report_id)
+				     u8 report_id, u16 requested_length,
+				     gfp_t gfp)
 {
 	struct vds_hcd_dev *dev = context;
 	struct vds_urb_context *urb_context = urb->hcpriv;
+	struct vds_event *event;
 	unsigned long flags;
 	int ret = 0;
 
 	if (!urb_context)
 		return -EINVAL;
 
+	event = kmalloc(sizeof(*event) + 3, gfp);
+	if (!event)
+		return -ENOMEM;
+
+	event->header.type = VDS_FRAME_USB_FEATURE_GET;
+	event->header.flags = 0;
+	event->header.length = 3;
+	event->payload[0] = report_id;
+	event->payload[1] = requested_length & 0xff;
+	event->payload[2] = requested_length >> 8;
+
 	spin_lock_irqsave(&dev->lock, flags);
 	if (dev->stopping) {
 		ret = -ESHUTDOWN;
+	} else if (urb_context->unlinked) {
+		ret = urb_context->unlink_status;
+	} else if (dev->event_count >= 16384) {
+		ret = -ENOSPC;
 	} else {
+		event->header.sequence = dev->next_sequence++;
+		list_add_tail(&event->list, &dev->events);
+		dev->event_count++;
+		dev->frames_to_user++;
+		event = NULL;
+
 		urb_context->feature_report_id = report_id;
 		urb_context->state = VDS_URB_PENDING_FEATURE_GET;
+		urb_context->enqueuing = false;
 		list_add_tail(&urb_context->list, &dev->pending_feature_get);
 	}
 	spin_unlock_irqrestore(&dev->lock, flags);
-	return ret;
+
+	if (ret) {
+		kfree(event);
+		return ret;
+	}
+
+	wake_up_interruptible(&dev->read_wq);
+	return 0;
 }
 
 static void vds_usb_set_status(void *context, u32 flags, bool enabled)
@@ -437,13 +471,19 @@ static void vds_flush_buffered_frames_locked(struct vds_hcd_dev *dev)
 	dev->event_count = 0;
 }
 
-static void vds_queue_urb_giveback(struct vds_hcd_dev *dev,
-				   struct vds_urb_context *context, int status)
+static void vds_finish_enqueue_giveback(struct vds_hcd_dev *dev,
+					struct vds_urb_context *context,
+					int status)
 {
 	unsigned long flags;
 	bool queued;
 
 	spin_lock_irqsave(&dev->lock, flags);
+	context->enqueuing = false;
+	if (context->unlinked) {
+		status = context->unlink_status;
+		context->ready_time = 0;
+	}
 	queued = vds_queue_urb_giveback_locked(dev, context, status);
 	spin_unlock_irqrestore(&dev->lock, flags);
 
@@ -615,16 +655,39 @@ static int vds_giveback_thread(void *data)
 			s64 delay_us = ktime_us_delta(context->ready_time, now);
 
 			if (delay_us > 0) {
-				ktime_t expires = context->ready_time;
+				DEFINE_WAIT(wait);
+				ktime_t expires;
 
 				spin_unlock_irqrestore(&dev->lock, flags);
-				set_current_state(TASK_INTERRUPTIBLE);
-				if (!kthread_should_stop())
-					schedule_hrtimeout_range_clock(&expires,
-								       50 * NSEC_PER_USEC,
-								       HRTIMER_MODE_ABS,
-								       CLOCK_MONOTONIC);
-				__set_current_state(TASK_RUNNING);
+				prepare_to_wait(&dev->giveback_wq, &wait,
+						TASK_INTERRUPTIBLE);
+				spin_lock_irqsave(&dev->lock, flags);
+				if (!kthread_should_stop() &&
+				    !list_empty(&dev->completed_urbs)) {
+					struct vds_urb_context *head =
+						list_first_entry(
+							&dev->completed_urbs,
+							struct vds_urb_context,
+							list);
+
+					if (head->ready_time &&
+					    ktime_after(head->ready_time,
+							ktime_get())) {
+						expires = head->ready_time;
+						spin_unlock_irqrestore(
+							&dev->lock, flags);
+						schedule_hrtimeout_range_clock(
+							&expires,
+							50 * NSEC_PER_USEC,
+							HRTIMER_MODE_ABS,
+							CLOCK_MONOTONIC);
+						finish_wait(&dev->giveback_wq,
+							    &wait);
+						continue;
+					}
+				}
+				spin_unlock_irqrestore(&dev->lock, flags);
+				finish_wait(&dev->giveback_wq, &wait);
 				continue;
 			}
 		}
@@ -1023,11 +1086,16 @@ static int vds_open(struct inode *inode, struct file *file)
 	(void)inode;
 
 	spin_lock_irqsave(&dev->lock, flags);
+	if (dev->stopping) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		return -ENODEV;
+	}
 	if (dev->opened) {
 		spin_unlock_irqrestore(&dev->lock, flags);
 		return -EBUSY;
 	}
 	dev->opened = true;
+	usb_get_hcd(dev->hcd);
 	spin_unlock_irqrestore(&dev->lock, flags);
 	return 0;
 }
@@ -1041,12 +1109,13 @@ static int vds_release(struct inode *inode, struct file *file)
 	(void)inode;
 
 	spin_lock_irqsave(&dev->lock, flags);
-	disconnect = dev->status_flags & VDS_STATUS_CONNECTED;
+	disconnect = !dev->stopping && (dev->status_flags & VDS_STATUS_CONNECTED);
 	dev->opened = false;
 	spin_unlock_irqrestore(&dev->lock, flags);
 
 	if (disconnect)
 		vds_set_connection(dev, false);
+	usb_put_hcd(dev->hcd);
 	return 0;
 }
 
@@ -1143,6 +1212,16 @@ static int vds_interrupt_in_urb(struct vds_hcd_dev *dev, struct urb *urb,
 	unsigned long flags;
 
 	spin_lock_irqsave(&dev->lock, flags);
+	if (context->unlinked) {
+		int status = context->unlink_status;
+
+		spin_unlock_irqrestore(&dev->lock, flags);
+		return status;
+	}
+	if (dev->stopping || !(dev->status_flags & VDS_STATUS_CONNECTED)) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		return -ESHUTDOWN;
+	}
 	packet = vds_pop_input_packet_locked(dev);
 	if (packet) {
 		vds_fill_hid_in_urb(urb, packet->payload, packet->length);
@@ -1152,6 +1231,7 @@ static int vds_interrupt_in_urb(struct vds_hcd_dev *dev, struct urb *urb,
 		return 0;
 	}
 
+	context->enqueuing = false;
 	context->state = VDS_URB_PENDING_HID_IN;
 	list_add_tail(&context->list, &dev->pending_hid_in);
 	spin_unlock_irqrestore(&dev->lock, flags);
@@ -1175,8 +1255,12 @@ static int vds_urb_enqueue(struct usb_hcd *hcd, struct urb *urb,
 		return -ENOMEM;
 	context->urb = urb;
 	context->ready_time = 0;
+	context->status = 0;
+	context->unlink_status = 0;
 	context->feature_report_id = 0;
 	context->state = VDS_URB_ACTIVE;
+	context->enqueuing = true;
+	context->unlinked = false;
 	context->deliver_iso_out = false;
 	context->deliver_iso_in = false;
 	INIT_LIST_HEAD(&context->list);
@@ -1247,7 +1331,7 @@ static int vds_urb_enqueue(struct usb_hcd *hcd, struct urb *urb,
 
 	if (timed_iso)
 		vds_schedule_iso_giveback(dev, context, urb, iso_input);
-	vds_queue_urb_giveback(dev, context, ret);
+	vds_finish_enqueue_giveback(dev, context, ret);
 	return 0;
 }
 
@@ -1264,10 +1348,17 @@ static int vds_urb_dequeue(struct usb_hcd *hcd, struct urb *urb, int status)
 	if (!ret) {
 		context = urb->hcpriv;
 		if (context) {
-			if (context->state == VDS_URB_PENDING_GIVEBACK) {
-				context->status = status;
+			if (context->enqueuing) {
+				context->unlinked = true;
+				context->unlink_status = status;
+			} else if (context->state == VDS_URB_PENDING_GIVEBACK) {
+				list_del_init(&context->list);
+				context->state = VDS_URB_ACTIVE;
 				context->ready_time = 0;
-				wake_giveback = true;
+				wake_giveback =
+					vds_queue_urb_giveback_locked(dev,
+								      context,
+								      status);
 			} else {
 				wake_giveback =
 					vds_queue_urb_giveback_locked(dev,
@@ -1321,28 +1412,34 @@ static int vds_hub_control(struct usb_hcd *hcd, u16 type_req, u16 value,
 			   u16 index, char *buf, u16 length)
 {
 	struct vds_hcd_dev *dev = vds_hcd_priv(hcd);
+	struct usb_hub_descriptor desc;
+	__le16 status[2];
 	unsigned long flags;
 	int ret = 0;
-
-	(void)length;
 
 	spin_lock_irqsave(&dev->lock, flags);
 	switch (type_req) {
 	case ClearHubFeature:
 		break;
 	case GetHubDescriptor:
-		vds_hub_descriptor((struct usb_hub_descriptor *)buf);
+		vds_hub_descriptor(&desc);
+		memcpy(buf, &desc, min_t(size_t, length, sizeof(desc)));
 		break;
 	case GetHubStatus:
-		*(__le32 *)buf = cpu_to_le32(0);
-		break;
-	case GetPortStatus:
-		if (index != 1) {
+		if (length < sizeof(__le32)) {
 			ret = -EPIPE;
 			break;
 		}
-		((__le16 *)buf)[0] = cpu_to_le16(dev->port_status);
-		((__le16 *)buf)[1] = cpu_to_le16(dev->port_status >> 16);
+		*(__le32 *)buf = cpu_to_le32(0);
+		break;
+	case GetPortStatus:
+		if (index != 1 || length < sizeof(status)) {
+			ret = -EPIPE;
+			break;
+		}
+		status[0] = cpu_to_le16(dev->port_status);
+		status[1] = cpu_to_le16(dev->port_status >> 16);
+		memcpy(buf, status, sizeof(status));
 		break;
 	case ClearPortFeature:
 		if (index != 1) {
@@ -1466,7 +1563,7 @@ static const struct hc_driver vds_hc_driver = {
 	/* Shown as this virtual HCD's product description in sysfs. */
 	.product_desc = "Virtual DualSense HCD",
 	.hcd_priv_size = sizeof(struct vds_hcd_dev),
-	.flags = HCD_USB2,
+	.flags = HCD_USB2 | HCD_BH,
 	.reset = vds_hcd_reset,
 	.start = vds_hcd_start,
 	.stop = vds_hcd_stop,
