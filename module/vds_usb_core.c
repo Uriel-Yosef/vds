@@ -267,11 +267,13 @@ vds_usb_enqueue_interface_event(const struct vds_usb_device_ops *ops,
 
 static int vds_usb_defer_feature_get(const struct vds_usb_device_ops *ops,
 				     void *context, struct urb *urb,
-				     u8 report_id)
+				     u8 report_id, u16 requested_length,
+				     gfp_t gfp)
 {
-	if (!ops || !ops->defer_feature_get || !ops->enqueue_frame)
+	if (!ops || !ops->defer_feature_get)
 		return -EPIPE;
-	return ops->defer_feature_get(context, urb, report_id);
+	return ops->defer_feature_get(context, urb, report_id, requested_length,
+				      gfp);
 }
 
 static int vds_usb_audio_control(struct vds_usb_device *dev, struct urb *urb,
@@ -374,11 +376,6 @@ static int vds_usb_hid_control(struct vds_usb_device *dev, struct urb *urb,
 	case HID_REQ_GET_REPORT:
 		if (report_type == HID_REPORT_TYPE_FEATURE) {
 			u16 requested_length = le16_to_cpu(setup->wLength);
-			u8 feature_get[3] = {
-				report_id,
-				requested_length & 0xff,
-				requested_length >> 8,
-			};
 
 			ret = vds_usb_copy_cached_feature_report(dev, urb,
 								 report_id);
@@ -389,18 +386,14 @@ static int vds_usb_hid_control(struct vds_usb_device *dev, struct urb *urb,
 
 			/*
 			 * A feature cache miss must be answered by the physical
-			 * controller. The HCD queues this URB before userspace
-			 * sees the request frame, so a fast reply cannot race the
-			 * pending list.
+			 * controller. Atomically queue the pending URB and the
+			 * userspace request frame so a fast reply cannot race
+			 * the pending list and an enqueue failure cannot leave
+			 * a dangling URB queued.
 			 */
 			ret = vds_usb_defer_feature_get(ops, context, urb,
-							report_id);
-			if (ret)
-				return ret;
-			ret = vds_usb_enqueue_frame(ops, context,
-						    VDS_FRAME_USB_FEATURE_GET,
-						    feature_get,
-						    sizeof(feature_get), gfp);
+							report_id,
+							requested_length, gfp);
 			return ret ? ret : -EINPROGRESS;
 		}
 		zero_report[0] = report_id;

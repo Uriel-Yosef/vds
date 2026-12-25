@@ -14,6 +14,7 @@
 #include <utility>
 
 #include <bluetooth/bluetooth.h>
+#include <bluetooth/hci.h>
 #include <bluetooth/l2cap.h>
 
 #include <fcntl.h>
@@ -23,6 +24,7 @@
 #include "unique_fd.hh"
 #include "vds_bt.hh"
 #include "vds_io.hh"
+#include "vds_log.hh"
 #include "vds_protocol.hh"
 
 namespace vds {
@@ -34,6 +36,89 @@ constexpr std::uint16_t kHidControlPsm = 0x0011;
 constexpr std::uint16_t kHidInterruptPsm = 0x0013;
 constexpr std::size_t kBtReadBufferSize = 1024;
 constexpr int kBtWritePollTimeoutMs = 1000;
+
+constexpr std::size_t kMgmtHeaderSize = 6;
+constexpr std::size_t kMgmtReadBufferSize = 2048;
+constexpr int kMaxMgmtEventsPerWake = 64;
+constexpr std::uint16_t kMgmtIndexNone = 0xffff;
+constexpr std::uint8_t kMgmtStatusSuccess = 0x00;
+
+constexpr std::uint16_t kMgmtOpReadIndexList = 0x0003;
+constexpr std::uint16_t kMgmtOpReadInfo = 0x0004;
+constexpr std::uint16_t kMgmtOpSetConnectable = 0x0007;
+
+constexpr std::uint16_t kMgmtEvCmdComplete = 0x0001;
+constexpr std::uint16_t kMgmtEvCmdStatus = 0x0002;
+constexpr std::uint16_t kMgmtEvIndexAdded = 0x0004;
+constexpr std::uint16_t kMgmtEvIndexRemoved = 0x0005;
+constexpr std::uint16_t kMgmtEvNewSettings = 0x0006;
+
+constexpr std::uint32_t kMgmtSettingPowered = 1u << 0;
+constexpr std::uint32_t kMgmtSettingConnectable = 1u << 1;
+constexpr std::uint32_t kMgmtSettingBredr = 1u << 7;
+
+constexpr auto kMgmtRetryWindow = std::chrono::seconds(5);
+constexpr int kMgmtMaxAttemptsPerWindow = 3;
+
+std::uint16_t read_le16(std::span<const std::uint8_t> bytes,
+                        std::size_t offset) {
+  return static_cast<std::uint16_t>(bytes[offset]) |
+         static_cast<std::uint16_t>(
+             static_cast<std::uint16_t>(bytes[offset + 1]) << 8);
+}
+
+std::uint32_t read_le32(std::span<const std::uint8_t> bytes,
+                        std::size_t offset) {
+  return static_cast<std::uint32_t>(bytes[offset]) |
+         (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
+         (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
+         (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
+}
+
+void write_le16(std::span<std::uint8_t> bytes, std::size_t offset,
+                std::uint16_t value) {
+  bytes[offset] = static_cast<std::uint8_t>(value & 0xffu);
+  bytes[offset + 1] = static_cast<std::uint8_t>((value >> 8) & 0xffu);
+}
+
+UniqueFd open_mgmt_socket(std::string &error_out) {
+  int raw_fd = ::socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK,
+                        BTPROTO_HCI);
+  if (raw_fd < 0 && errno == EINVAL) {
+    raw_fd = ::socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI);
+    if (raw_fd >= 0) {
+      UniqueFd fd(raw_fd);
+      if (::fcntl(fd.get(), F_SETFD, FD_CLOEXEC) < 0) {
+        error_out = "failed to set MGMT socket close-on-exec: " +
+                    std::string(std::strerror(errno));
+        return {};
+      }
+      const int flags = ::fcntl(fd.get(), F_GETFL, 0);
+      if (flags < 0 || ::fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK) < 0) {
+        error_out = "failed to set MGMT socket non-blocking: " +
+                    std::string(std::strerror(errno));
+        return {};
+      }
+      raw_fd = fd.release();
+    }
+  }
+  if (raw_fd < 0) {
+    error_out = std::strerror(errno);
+    return {};
+  }
+
+  UniqueFd fd(raw_fd);
+  sockaddr_hci sockaddr{};
+  sockaddr.hci_family = AF_BLUETOOTH;
+  sockaddr.hci_dev = HCI_DEV_NONE;
+  sockaddr.hci_channel = HCI_CHANNEL_CONTROL;
+  if (::bind(fd.get(), reinterpret_cast<const struct sockaddr *>(&sockaddr),
+             sizeof(sockaddr)) < 0) {
+    error_out = std::strerror(errno);
+    return {};
+  }
+  return fd;
+}
 
 void close_if_open(int &fd) {
   if (fd >= 0) {
@@ -126,6 +211,16 @@ UniqueFd listen_l2cap_psm(std::uint16_t psm) {
                              " listener reuse: " + std::strerror(errno));
   }
 
+  // Require Bluetooth link-key authentication and encryption (prevents
+  // unauthenticated HID injection via BD_ADDR spoofing).
+  bt_security security{};
+  security.level = BT_SECURITY_MEDIUM;
+  if (::setsockopt(fd.get(), SOL_BLUETOOTH, BT_SECURITY, &security,
+                   sizeof(security)) < 0) {
+    throw std::runtime_error("failed to set " + psm_name(psm) +
+                             " security level: " + std::strerror(errno));
+  }
+
   const std::array<std::uint8_t, 6> any_address{};
   sockaddr_l2 sockaddr{};
   fill_l2cap_sockaddr(sockaddr, psm, any_address);
@@ -173,6 +268,293 @@ std::optional<BtAcceptedChannel> accept_l2cap_psm(int listener_fd,
 }
 
 } // namespace
+
+BtMgmtMonitor::BtMgmtMonitor(Logger &logger) {
+  std::string error;
+  fd_ = open_mgmt_socket(error);
+  if (!fd_) {
+    logger.log(LogScope::Bluetooth, LogLevel::Warn,
+               "Bluetooth MGMT unavailable (" + error +
+                   "); automatic connectable management disabled");
+    return;
+  }
+
+  if (!send_command(kMgmtOpReadIndexList, kMgmtIndexNone, {}, logger)) {
+    close();
+  }
+}
+
+bool BtMgmtMonitor::send_command(std::uint16_t opcode, std::uint16_t index,
+                                 std::span<const std::uint8_t> params,
+                                 Logger &logger) {
+  if (!fd_) {
+    return false;
+  }
+
+  std::vector<std::uint8_t> packet(kMgmtHeaderSize + params.size());
+  write_le16(packet, 0, opcode);
+  write_le16(packet, 2, index);
+  write_le16(packet, 4, static_cast<std::uint16_t>(params.size()));
+  if (!params.empty()) {
+    std::copy(params.begin(), params.end(),
+              packet.begin() + static_cast<std::ptrdiff_t>(kMgmtHeaderSize));
+  }
+
+  while (true) {
+    const ssize_t written = ::write(fd_.get(), packet.data(), packet.size());
+    if (written == static_cast<ssize_t>(packet.size())) {
+      return true;
+    }
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
+    const int error = written < 0 ? errno : EIO;
+    logger.log(LogScope::Bluetooth, LogLevel::Warn,
+               "Bluetooth MGMT write failed: " +
+                   std::string(std::strerror(error)));
+    return false;
+  }
+}
+
+void BtMgmtMonitor::request_adapter_info(std::uint16_t index, Logger &logger) {
+  if (index == kMgmtIndexNone) {
+    return;
+  }
+  auto &state = adapters_[index];
+  if (state.info_requested) {
+    return;
+  }
+  if (send_command(kMgmtOpReadInfo, index, {}, logger)) {
+    state.info_requested = true;
+  }
+}
+
+void BtMgmtMonitor::ensure_connectable(std::uint16_t index, AdapterState &state,
+                                       Logger &logger) {
+  if (!state.info_loaded || state.set_connectable_pending) {
+    return;
+  }
+  const std::uint32_t required_supported =
+      kMgmtSettingConnectable | kMgmtSettingBredr;
+  if ((state.supported_settings & required_supported) != required_supported) {
+    return;
+  }
+  const std::uint32_t required_current =
+      kMgmtSettingPowered | kMgmtSettingBredr;
+  if ((state.current_settings & required_current) != required_current) {
+    return;
+  }
+  if ((state.current_settings & kMgmtSettingConnectable) != 0) {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (state.attempt_window_start == std::chrono::steady_clock::time_point{} ||
+      now - state.attempt_window_start >= kMgmtRetryWindow) {
+    state.attempt_window_start = now;
+    state.recent_attempts = 0;
+    state.rate_limit_logged = false;
+  }
+  if (state.recent_attempts >= kMgmtMaxAttemptsPerWindow) {
+    if (!state.rate_limit_logged) {
+      state.rate_limit_logged = true;
+      logger.log(LogScope::Bluetooth, LogLevel::Warn,
+                 "rate-limiting Bluetooth connectable retries hci" +
+                     std::to_string(index));
+    }
+    return;
+  }
+
+  const std::array<std::uint8_t, 1> enable{1};
+  ++state.recent_attempts;
+  if (send_command(kMgmtOpSetConnectable, index, enable, logger)) {
+    state.set_connectable_pending = true;
+  }
+}
+
+void BtMgmtMonitor::handle_event(std::span<const std::uint8_t> packet,
+                                 Logger &logger) {
+  if (packet.size() < kMgmtHeaderSize) {
+    return;
+  }
+
+  const std::uint16_t event = read_le16(packet, 0);
+  const std::uint16_t index = read_le16(packet, 2);
+  const std::uint16_t param_len = read_le16(packet, 4);
+  if (packet.size() < kMgmtHeaderSize + param_len) {
+    return;
+  }
+  const auto params = packet.subspan(kMgmtHeaderSize, param_len);
+
+  if (event == kMgmtEvIndexAdded) {
+    if (index != kMgmtIndexNone) {
+      adapters_[index] = AdapterState{};
+      request_adapter_info(index, logger);
+    }
+    return;
+  }
+
+  if (event == kMgmtEvIndexRemoved) {
+    adapters_.erase(index);
+    return;
+  }
+
+  if (event == kMgmtEvNewSettings) {
+    if (index == kMgmtIndexNone || params.size() < 4) {
+      return;
+    }
+    const std::uint32_t new_settings = read_le32(params, 0);
+    auto it = adapters_.find(index);
+    if (it == adapters_.end() || !it->second.info_loaded) {
+      request_adapter_info(index, logger);
+      return;
+    }
+
+    auto &state = it->second;
+    const bool was_powered = (state.current_settings & kMgmtSettingPowered) != 0;
+    const bool is_powered = (new_settings & kMgmtSettingPowered) != 0;
+    state.current_settings = new_settings;
+    if (!is_powered || !was_powered) {
+      state.attempt_window_start = {};
+      state.recent_attempts = 0;
+      state.rate_limit_logged = false;
+    }
+    if (!is_powered || (new_settings & kMgmtSettingConnectable) != 0) {
+      state.set_connectable_pending = false;
+    }
+    ensure_connectable(index, state, logger);
+    return;
+  }
+
+  if (event == kMgmtEvCmdComplete) {
+    if (params.size() < 3) {
+      return;
+    }
+    const std::uint16_t cmd_opcode = read_le16(params, 0);
+    const std::uint8_t status = params[2];
+    const auto cmd_data = params.subspan(3);
+
+    if (cmd_opcode == kMgmtOpReadIndexList) {
+      if (status != kMgmtStatusSuccess || cmd_data.size() < 2) {
+        return;
+      }
+      const std::uint16_t count = read_le16(cmd_data, 0);
+      if (cmd_data.size() < 2 + static_cast<std::size_t>(count) * 2) {
+        return;
+      }
+      for (std::uint16_t i = 0; i < count; ++i) {
+        const std::uint16_t controller_index =
+            read_le16(cmd_data, 2 + static_cast<std::size_t>(i) * 2);
+        request_adapter_info(controller_index, logger);
+      }
+      return;
+    }
+
+    if (cmd_opcode == kMgmtOpReadInfo) {
+      if (index == kMgmtIndexNone) {
+        return;
+      }
+      auto &state = adapters_[index];
+      state.info_requested = false;
+      if (status != kMgmtStatusSuccess || cmd_data.size() < 17) {
+        return;
+      }
+      state.supported_settings = read_le32(cmd_data, 9);
+      state.current_settings = read_le32(cmd_data, 13);
+      state.info_loaded = true;
+      ensure_connectable(index, state, logger);
+      return;
+    }
+
+    if (cmd_opcode == kMgmtOpSetConnectable) {
+      if (index == kMgmtIndexNone) {
+        return;
+      }
+      auto it = adapters_.find(index);
+      if (it != adapters_.end()) {
+        it->second.set_connectable_pending = false;
+      }
+      if (status != kMgmtStatusSuccess) {
+        logger.log(LogScope::Bluetooth, LogLevel::Warn,
+                   "failed to enable Bluetooth connectable hci" +
+                       std::to_string(index) +
+                       " status=" + std::to_string(status));
+        return;
+      }
+      if (cmd_data.size() >= 4) {
+        const std::uint32_t updated_settings = read_le32(cmd_data, 0);
+        if (it != adapters_.end()) {
+          it->second.current_settings = updated_settings;
+        }
+        if ((updated_settings & kMgmtSettingConnectable) != 0) {
+          logger.log(LogScope::Bluetooth, LogLevel::Info,
+                     "enabled Bluetooth connectable mode hci" +
+                         std::to_string(index));
+        }
+      }
+      return;
+    }
+    return;
+  }
+
+  if (event == kMgmtEvCmdStatus) {
+    if (params.size() < 3) {
+      return;
+    }
+    const std::uint16_t cmd_opcode = read_le16(params, 0);
+    const std::uint8_t status = params[2];
+    if (index == kMgmtIndexNone) {
+      return;
+    }
+    auto it = adapters_.find(index);
+    if (cmd_opcode == kMgmtOpReadInfo && it != adapters_.end()) {
+      it->second.info_requested = false;
+    } else if (cmd_opcode == kMgmtOpSetConnectable) {
+      if (it != adapters_.end()) {
+        it->second.set_connectable_pending = false;
+      }
+      if (status != kMgmtStatusSuccess) {
+        logger.log(LogScope::Bluetooth, LogLevel::Warn,
+                   "failed to enable Bluetooth connectable hci" +
+                       std::to_string(index) +
+                       " status=" + std::to_string(status));
+      }
+    }
+  }
+}
+
+void BtMgmtMonitor::drain(Logger &logger) {
+  if (!fd_) {
+    return;
+  }
+
+  std::array<std::uint8_t, kMgmtReadBufferSize> buffer{};
+  for (int i = 0; i < kMaxMgmtEventsPerWake && fd_; ++i) {
+    const ssize_t got = ::read(fd_.get(), buffer.data(), buffer.size());
+    if (got < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        break;
+      }
+      logger.log(LogScope::Bluetooth, LogLevel::Warn,
+                 "Bluetooth MGMT read failed: " +
+                     std::string(std::strerror(errno)) +
+                     "; disabling connectable monitor");
+      close();
+      break;
+    }
+    if (got == 0) {
+      logger.log(LogScope::Bluetooth, LogLevel::Warn,
+                 "Bluetooth MGMT socket closed; disabling connectable monitor");
+      close();
+      break;
+    }
+    handle_event(std::span(buffer.data(), static_cast<std::size_t>(got)),
+                 logger);
+  }
+}
 
 BtL2capAcceptor::BtL2capAcceptor()
     : control_listener_fd_(listen_l2cap_psm(kHidControlPsm)),

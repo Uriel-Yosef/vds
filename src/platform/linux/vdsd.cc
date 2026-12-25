@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -206,6 +207,7 @@ enum class EventType : std::uint32_t {
   BtAcceptControl = 5,
   BtAcceptInterrupt = 6,
   Udev = 7,
+  BtMgmt = 8,
 };
 
 struct EventSource {
@@ -412,13 +414,21 @@ int open_control_socket(const std::string &path) {
   }
   std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
 
-  if (::bind(fd.get(), reinterpret_cast<const sockaddr *>(&address),
-             sizeof(address)) < 0) {
-    const int error = errno;
+  const mode_t previous_umask = ::umask(0117);
+  const int bind_result = ::bind(
+      fd.get(), reinterpret_cast<const sockaddr *>(&address), sizeof(address));
+  const int bind_error = errno;
+  ::umask(previous_umask);
+  if (bind_result < 0) {
     throw std::runtime_error("failed to bind control socket " + path + ": " +
+                             std::strerror(bind_error));
+  }
+  if (::chmod(path.c_str(), 0660) < 0) {
+    const int error = errno;
+    ::unlink(path.c_str());
+    throw std::runtime_error("failed to chmod control socket " + path + ": " +
                              std::strerror(error));
   }
-  (void)::chmod(path.c_str(), 0660);
 
   if (::listen(fd.get(), 4) < 0) {
     const int error = errno;
@@ -2019,14 +2029,22 @@ void handle_control_client(int control_fd, std::span<VirtualPort> ports,
                              std::string(std::strerror(errno)));
   }
 
+  timeval io_timeout{.tv_sec = 1, .tv_usec = 0};
+  (void)::setsockopt(client_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &io_timeout,
+                     sizeof(io_timeout));
+  (void)::setsockopt(client_fd.get(), SOL_SOCKET, SO_SNDTIMEO, &io_timeout,
+                     sizeof(io_timeout));
+
   std::array<char, 256> buffer{};
   ssize_t got = 0;
   do {
     got = ::read(client_fd.get(), buffer.data(), buffer.size() - 1);
   } while (got < 0 && errno == EINTR);
   if (got < 0) {
-    throw std::runtime_error("read control client failed: " +
-                             std::string(std::strerror(errno)));
+    logger.log(vds::LogScope::Control, vds::LogLevel::Warn,
+               "read control client failed: " +
+                   std::string(std::strerror(errno)));
+    return;
   }
   if (got <= 0) {
     return;
@@ -2117,6 +2135,7 @@ void add_epoll_fd(int epoll_fd, int fd, EventType type, std::size_t index) {
 }
 
 vds::UniqueFd rebuild_epoll(int control_fd, vds::BtL2capAcceptor &bt_acceptor,
+                            const vds::BtMgmtMonitor &bt_mgmt,
                             const vds::VdsDeviceMonitor &vds_monitor,
                             std::span<VirtualPort> ports,
                             std::span<ControllerRuntime> controllers) {
@@ -2132,6 +2151,9 @@ vds::UniqueFd rebuild_epoll(int control_fd, vds::BtL2capAcceptor &bt_acceptor,
                EventType::BtAcceptControl, 0);
   add_epoll_fd(epoll_fd.get(), bt_acceptor.interrupt_listener_fd(),
                EventType::BtAcceptInterrupt, 0);
+  if (bt_mgmt.active()) {
+    add_epoll_fd(epoll_fd.get(), bt_mgmt.fd(), EventType::BtMgmt, 0);
+  }
   for (std::size_t i = 0; i < ports.size(); ++i) {
     add_epoll_fd(epoll_fd.get(), ports[i].fd.get(), EventType::Port, i);
   }
@@ -2185,6 +2207,7 @@ int main(int argc, char **argv) {
 
     vds::UniqueFd control_fd(open_control_socket(options.socket));
     vds::BtL2capAcceptor bt_acceptor;
+    vds::BtMgmtMonitor bt_mgmt(logger);
     vds::VdsDeviceMonitor vds_monitor;
     logger.log(vds::LogScope::Bluetooth, vds::LogLevel::Info,
                "listening for controller-initiated raw HID channels");
@@ -2222,8 +2245,8 @@ int main(int argc, char **argv) {
       }
 
       if (epoll_dirty || !epoll_fd) {
-        epoll_fd = rebuild_epoll(control_fd.get(), bt_acceptor, vds_monitor,
-                                 ports, controllers);
+        epoll_fd = rebuild_epoll(control_fd.get(), bt_acceptor, bt_mgmt,
+                                 vds_monitor, ports, controllers);
         epoll_dirty = false;
       }
 
@@ -2270,6 +2293,23 @@ int main(int argc, char **argv) {
           }
           if ((revents & (EPOLLERR | EPOLLHUP)) != 0) {
             throw std::runtime_error("Bluetooth listener epoll error");
+          }
+          continue;
+        }
+
+        if (source.type == EventType::BtMgmt) {
+          if ((revents & EPOLLIN) != 0) {
+            bt_mgmt.drain(logger);
+            if (!bt_mgmt.active()) {
+              epoll_dirty = true;
+            }
+          }
+          if ((revents & (EPOLLERR | EPOLLHUP)) != 0) {
+            logger.log(vds::LogScope::Bluetooth, vds::LogLevel::Warn,
+                       "Bluetooth MGMT epoll error; disabling connectable "
+                       "monitor");
+            bt_mgmt.close();
+            epoll_dirty = true;
           }
           continue;
         }
