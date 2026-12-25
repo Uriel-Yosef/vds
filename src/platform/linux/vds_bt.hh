@@ -2,19 +2,63 @@
 // Copyright (C) 2026 Jihong Min <hurryman2212@gmail.com>
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "unique_fd.hh"
 
 namespace vds {
 
+class Logger;
+
 struct BtAcceptedChannel {
   std::string address;
   UniqueFd fd;
+};
+
+class BtMgmtMonitor {
+public:
+  explicit BtMgmtMonitor(Logger &logger);
+
+  BtMgmtMonitor(const BtMgmtMonitor &) = delete;
+  BtMgmtMonitor &operator=(const BtMgmtMonitor &) = delete;
+  BtMgmtMonitor(BtMgmtMonitor &&other) noexcept = default;
+  BtMgmtMonitor &operator=(BtMgmtMonitor &&other) noexcept = default;
+
+  int fd() const { return fd_.get(); }
+  bool active() const { return fd_.valid(); }
+  void close() {
+    fd_.reset();
+    adapters_.clear();
+  }
+  void drain(Logger &logger);
+
+private:
+  struct AdapterState {
+    std::uint32_t supported_settings = 0;
+    std::uint32_t current_settings = 0;
+    bool info_loaded = false;
+    bool info_requested = false;
+    bool set_connectable_pending = false;
+    std::chrono::steady_clock::time_point attempt_window_start{};
+    int recent_attempts = 0;
+    bool rate_limit_logged = false;
+  };
+
+  bool send_command(std::uint16_t opcode, std::uint16_t index,
+                    std::span<const std::uint8_t> params, Logger &logger);
+  void request_adapter_info(std::uint16_t index, Logger &logger);
+  void ensure_connectable(std::uint16_t index, AdapterState &state,
+                          Logger &logger);
+  void handle_event(std::span<const std::uint8_t> packet, Logger &logger);
+
+  UniqueFd fd_;
+  std::unordered_map<std::uint16_t, AdapterState> adapters_;
 };
 
 class BtL2capAcceptor {

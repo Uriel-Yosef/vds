@@ -207,6 +207,7 @@ enum class EventType : std::uint32_t {
   BtAcceptControl = 5,
   BtAcceptInterrupt = 6,
   Udev = 7,
+  BtMgmt = 8,
 };
 
 struct EventSource {
@@ -2134,6 +2135,7 @@ void add_epoll_fd(int epoll_fd, int fd, EventType type, std::size_t index) {
 }
 
 vds::UniqueFd rebuild_epoll(int control_fd, vds::BtL2capAcceptor &bt_acceptor,
+                            const vds::BtMgmtMonitor &bt_mgmt,
                             const vds::VdsDeviceMonitor &vds_monitor,
                             std::span<VirtualPort> ports,
                             std::span<ControllerRuntime> controllers) {
@@ -2149,6 +2151,9 @@ vds::UniqueFd rebuild_epoll(int control_fd, vds::BtL2capAcceptor &bt_acceptor,
                EventType::BtAcceptControl, 0);
   add_epoll_fd(epoll_fd.get(), bt_acceptor.interrupt_listener_fd(),
                EventType::BtAcceptInterrupt, 0);
+  if (bt_mgmt.active()) {
+    add_epoll_fd(epoll_fd.get(), bt_mgmt.fd(), EventType::BtMgmt, 0);
+  }
   for (std::size_t i = 0; i < ports.size(); ++i) {
     add_epoll_fd(epoll_fd.get(), ports[i].fd.get(), EventType::Port, i);
   }
@@ -2202,6 +2207,7 @@ int main(int argc, char **argv) {
 
     vds::UniqueFd control_fd(open_control_socket(options.socket));
     vds::BtL2capAcceptor bt_acceptor;
+    vds::BtMgmtMonitor bt_mgmt(logger);
     vds::VdsDeviceMonitor vds_monitor;
     logger.log(vds::LogScope::Bluetooth, vds::LogLevel::Info,
                "listening for controller-initiated raw HID channels");
@@ -2239,8 +2245,8 @@ int main(int argc, char **argv) {
       }
 
       if (epoll_dirty || !epoll_fd) {
-        epoll_fd = rebuild_epoll(control_fd.get(), bt_acceptor, vds_monitor,
-                                 ports, controllers);
+        epoll_fd = rebuild_epoll(control_fd.get(), bt_acceptor, bt_mgmt,
+                                 vds_monitor, ports, controllers);
         epoll_dirty = false;
       }
 
@@ -2287,6 +2293,23 @@ int main(int argc, char **argv) {
           }
           if ((revents & (EPOLLERR | EPOLLHUP)) != 0) {
             throw std::runtime_error("Bluetooth listener epoll error");
+          }
+          continue;
+        }
+
+        if (source.type == EventType::BtMgmt) {
+          if ((revents & EPOLLIN) != 0) {
+            bt_mgmt.drain(logger);
+            if (!bt_mgmt.active()) {
+              epoll_dirty = true;
+            }
+          }
+          if ((revents & (EPOLLERR | EPOLLHUP)) != 0) {
+            logger.log(vds::LogScope::Bluetooth, vds::LogLevel::Warn,
+                       "Bluetooth MGMT epoll error; disabling connectable "
+                       "monitor");
+            bt_mgmt.close();
+            epoll_dirty = true;
           }
           continue;
         }

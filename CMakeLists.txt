@@ -148,7 +148,7 @@ if(WIN32)
             advapi32)
 else()
   add_library(vds_bt OBJECT src/platform/linux/vds_bt.cc)
-  target_link_libraries(vds_bt PUBLIC vds_protocol vds_io PkgConfig::BLUEZ)
+  target_link_libraries(vds_bt PUBLIC vds_protocol vds_io vds_log PkgConfig::BLUEZ)
 
   add_library(vds_bluez OBJECT src/platform/linux/vds_bluez.cc)
   target_include_directories(vds_bluez PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
