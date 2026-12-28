@@ -703,7 +703,15 @@ static int vds_giveback_thread(void *data)
 			status = vds_iso_out_urb(dev, urb);
 		if (!status && context->deliver_iso_in)
 			status = vds_iso_in_urb(dev, urb);
+		/*
+		 * usb_hcd_giveback_urb() takes bh->lock with spin_lock() and
+		 * expects local IRQs disabled; calling it with IRQs enabled
+		 * from a kthread can self-deadlock if usb_giveback_urb_bh()
+		 * preempts this CPU in softirq context.
+		 */
+		local_irq_save(flags);
 		usb_hcd_giveback_urb(dev->hcd, urb, status);
+		local_irq_restore(flags);
 		kfree(context);
 	}
 
